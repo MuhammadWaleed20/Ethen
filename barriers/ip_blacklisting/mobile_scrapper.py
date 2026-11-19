@@ -1,4 +1,6 @@
+import random
 import time
+from urllib.parse import urlparse
 import requests
 
 PHONE_TAILSCALE_IP = "100.65.52.47"  # Replace with your phone's Tailscale IP
@@ -12,6 +14,22 @@ PROXIES = {
 }
 
 IP_CHECK_URLS = ["https://api.ipify.org", "https://ifconfig.me/ip"]
+_LAST_HIT_BY_HOST: dict[str, float] = {}
+
+
+def pace_request(url: str, min_delay: float = 2.0, max_delay: float = 5.0) -> None:
+    """Enforce a randomized pause between requests to the same host to avoid bursts."""
+    host = urlparse(url).netloc or "default"
+    now = time.monotonic()
+    last_hit = _LAST_HIT_BY_HOST.get(host)
+
+    if last_hit is not None:
+        target_gap = random.uniform(min_delay, max_delay)
+        elapsed = now - last_hit
+        if elapsed < target_gap:
+            time.sleep(target_gap - elapsed)
+
+    _LAST_HIT_BY_HOST[host] = time.monotonic()
 
 
 def get_public_ip(retries: int = 12, delay: float = 2.0) -> str | None:
@@ -28,27 +46,34 @@ def get_public_ip(retries: int = 12, delay: float = 2.0) -> str | None:
     return None
 
 
-def rotate_mobile_ip(wait_after_trigger: int = 12) -> str | None:
+def rotate_mobile_ip(wait_after_trigger: int = 12, max_same_ip_retries: int = 1) -> str | None:
     """Trigger Airplane Mode cycle on the phone and return the new IP."""
     old_ip = get_public_ip(retries=2, delay=1.0)
     print(f"[ROTATE] Current IP: {old_ip or 'Unknown'}")
 
-    if ROTATE_WEBHOOK_URL:
-        try:
-            requests.get(ROTATE_WEBHOOK_URL, timeout=10)
-            print("[ROTATE] Webhook triggered.")
-        except requests.RequestException as exc:
-            print(f"[ROTATE] Webhook warning: {exc}")
-    else:
-        print("[ROTATE] No webhook configured. Toggle Airplane Mode ON then OFF on the phone...")
+    new_ip: str | None = None
+    for cycle in range(max_same_ip_retries + 1):
+        if ROTATE_WEBHOOK_URL:
+            try:
+                requests.get(ROTATE_WEBHOOK_URL, timeout=10)
+                print("[ROTATE] Webhook triggered.")
+            except requests.RequestException as exc:
+                print(f"[ROTATE] Webhook warning: {exc}")
+        else:
+            print("[ROTATE] No webhook configured. Toggle Airplane Mode ON then OFF on the phone...")
 
-    # Allow Airplane Mode ON -> wait -> OFF -> cellular & Tailscale reconnect
-    time.sleep(wait_after_trigger)
-    new_ip = get_public_ip(retries=15, delay=2.0)
-    print(f"[ROTATE] Post-rotation IP: {new_ip or 'Unavailable'}")
+        # Allow Airplane Mode ON -> wait -> OFF -> cellular & Tailscale reconnect
+        time.sleep(wait_after_trigger)
+        new_ip = get_public_ip(retries=15, delay=2.0)
+        print(f"[ROTATE] Post-rotation IP: {new_ip or 'Unavailable'}")
 
-    if old_ip and new_ip and old_ip == new_ip:
-        print("[WARN] Same IP returned (carrier CGNAT pool reuse).")
+        if old_ip and new_ip and old_ip == new_ip:
+            print("[WARN] Same IP returned (carrier CGNAT pool reuse).")
+            if cycle < max_same_ip_retries:
+                print("[ROTATE] Retrying rotation to obtain a distinct IP...")
+                continue
+        break
+
     return new_ip
 
 
@@ -67,7 +92,14 @@ def is_layer1_block(resp: requests.Response) -> bool:
     return any(m in body for m in markers)
 
 
-def fetch_url(url: str, max_rotations: int = 3) -> requests.Response | None:
+def fetch_url(
+    url: str,
+    max_rotations: int = 3,
+    max_transient_retries: int = 2,
+    min_delay: float = 2.0,
+    max_delay: float = 5.0,
+) -> requests.Response | None:
+    """Fetch a URL with per-host pacing, transient error backoff, and capped IP rotation."""
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -76,19 +108,43 @@ def fetch_url(url: str, max_rotations: int = 3) -> requests.Response | None:
         )
     }
 
-    for attempt in range(max_rotations + 1):
-        try:
-            resp = requests.get(url, headers=headers, proxies=PROXIES, timeout=15)
-            if not is_layer1_block(resp):
+    rotations_used = 0
+
+    while True:
+        transient_attempts = 0
+
+        while True:
+            pace_request(url, min_delay=min_delay, max_delay=max_delay)
+            try:
+                resp = requests.get(url, headers=headers, proxies=PROXIES, timeout=15)
+            except requests.RequestException as exc:
+                transient_attempts += 1
+                if transient_attempts > max_transient_retries:
+                    print(f"[ERROR] Transient network retries exhausted for {url}: {exc}")
+                    return None
+                backoff = (1.5 * transient_attempts) + random.uniform(0.3, 1.2)
+                print(f"[GUARD] Transient error ({exc}); backing off {backoff:.1f}s...")
+                time.sleep(backoff)
+                continue
+
+            if resp.status_code == 429:
+                retry_after = resp.headers.get("Retry-After")
+                if retry_after and retry_after.isdigit():
+                    wait_sec = min(float(retry_after), 30.0)
+                    print(f"[GUARD] HTTP 429 with Retry-After={wait_sec}s; waiting...")
+                    time.sleep(wait_sec)
+
+            if is_layer1_block(resp):
+                print(f"[BLOCK] HTTP {resp.status_code} detected for {url}")
+                if rotations_used < max_rotations:
+                    rotations_used += 1
+                    print(f"[GUARD] Triggering rotation {rotations_used}/{max_rotations}...")
+                    rotate_mobile_ip()
+                    break  # Re-enter outer loop with fresh mobile IP
+                print("[GUARD] Block/rate-limit persists after max rotations.")
                 return resp
-            print(f"[BLOCK] HTTP {resp.status_code} on attempt {attempt + 1} for {url}")
-        except requests.RequestException as exc:
-            print(f"[ERROR] Request failed on attempt {attempt + 1}: {exc}")
 
-        if attempt < max_rotations:
-            rotate_mobile_ip()
-
-    return None
+            return resp
 
 
 if __name__ == "__main__":
