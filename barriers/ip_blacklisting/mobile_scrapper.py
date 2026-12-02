@@ -78,16 +78,30 @@ def rotate_mobile_ip(wait_after_trigger: int = 12, max_same_ip_retries: int = 1)
 
 
 def is_layer1_block(resp: requests.Response) -> bool:
-    """Detect common IP blocks / rate limits / challenge pages."""
+    """Detect a response that is a block/rate-limit page, not ordinary content.
+
+    A bare "captcha" or short body isn't enough on its own: lots of normal pages embed
+    a login reCAPTCHA widget and still return a full page of real content around it.
+    Only a non-2xx status, or a short body that is dominated by block language, counts.
+    """
     if resp.status_code in (403, 429, 503):
         return True
+    if resp.status_code >= 400:
+        return True
+
     body = resp.text.lower()
+    if len(body) > 5000:
+        # A real page is long; a block/interstitial page is almost always short.
+        return False
+
     markers = [
         "access denied",
         "too many requests",
         "unusual traffic",
-        "captcha",
         "verify you are human",
+        "attention required! | cloudflare",
+        "just a moment...",
+        "please enable cookies",
     ]
     return any(m in body for m in markers)
 

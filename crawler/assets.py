@@ -44,7 +44,13 @@ def save_asset(
     try:
         status, content, ctype = fetch_bytes_fn(url)
         if status != 200 or not content:
-            return None
+            return {
+                "kind": kind,
+                "url": url,
+                "parent_url": parent_url,
+                "error": f"HTTP {status}" if status != 200 else "empty response body",
+                "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
+            }
 
         sha_full = hashlib.sha256(content).hexdigest()
         ext = Path(urlparse(url).path).suffix.lower()
@@ -52,7 +58,9 @@ def save_asset(
             if "pdf" in ctype.lower():
                 ext = ".pdf"
             elif "image/" in ctype.lower():
-                ext = "." + ctype.lower().split("image/")[1].split(";")[0].strip()
+                # e.g. "image/svg+xml" -> "svg", "image/jpeg" -> "jpeg", not the raw subtype
+                subtype = ctype.lower().split("image/")[1].split(";")[0].strip()
+                ext = "." + subtype.split("+")[0]
             else:
                 ext = ".bin"
 

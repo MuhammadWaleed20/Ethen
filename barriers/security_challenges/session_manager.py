@@ -45,8 +45,15 @@ class SessionPersistenceManager:
         self,
         session_id: str,
         refresh_callback: Callable[[SessionRecord], SessionRecord],
+        force: bool = False,
     ) -> SessionRecord:
-        """Ensure only one worker refreshes a given session_id while peers wait."""
+        """Ensure only one worker refreshes a given session_id while peers wait.
+
+        force=True skips the is_expired() check and always refreshes. Pass this when
+        a caller just saw a 401/403 for this session: a session with no expires_at set
+        is never "expired" by the clock, so without force it would refresh exactly once
+        and then be treated as good forever, even after the server starts rejecting it.
+        """
         with self._refresh_cond:
             while session_id in self._refreshing:
                 self._refresh_cond.wait(timeout=30.0)
@@ -55,7 +62,7 @@ class SessionPersistenceManager:
             if current is None:
                 raise KeyError(f"Unknown session_id: {session_id}")
 
-            if not current.is_expired() and current.refresh_count > 0:
+            if not force and not current.is_expired() and current.refresh_count > 0:
                 return current
 
             if current.refresh_count >= self.max_refreshes_per_session:

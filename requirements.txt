@@ -1,0 +1,13 @@
+# Core HTTP / TLS-impersonation
+requests>=2.31
+curl_cffi>=0.7
+
+# HTML parsing
+beautifulsoup4>=4.12
+
+# Browser automation (Layers 3-5: fingerprinting, hydration, behaviour)
+# After installing, also run: playwright install chromium
+playwright>=1.45
+
+# PDF text extraction for main.py's chunks.jsonl / all_pdfs_text.txt export
+pypdf>=4.2

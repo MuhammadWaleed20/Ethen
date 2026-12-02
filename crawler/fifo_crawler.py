@@ -3,10 +3,30 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 from urllib.parse import urldefrag, urljoin, urlparse
+from urllib.robotparser import RobotFileParser
 from bs4 import BeautifulSoup
 
 from .assets import default_fetch_bytes, extract_tables, save_asset
 from .url_utils import DOC_EXTS, IMAGE_EXTS, SKIP_EXTS, canonicalize_url, classify_path
+
+# Tags that hold menus, headers and footers rather than page content. Stripped before
+# text/heading extraction so every page doesn't repeat the same nav boilerplate.
+BOILERPLATE_SELECTORS = ("nav", "header", "footer", "aside", "[role='navigation']")
+
+
+def _load_robots(start_norm: str, fetch_bytes_fn, user_agent: str) -> RobotFileParser | None:
+    """Fetch and parse robots.txt for the start URL's host. Returns None if unreachable."""
+    robots_url = urljoin(start_norm, "/robots.txt")
+    rp = RobotFileParser()
+    try:
+        status, raw_bytes, _ = fetch_bytes_fn(robots_url)
+        if status != 200 or not raw_bytes:
+            rp.allow_all = True
+            return rp
+        rp.parse(raw_bytes.decode("utf-8", errors="replace").splitlines())
+    except Exception:
+        rp.allow_all = True
+    return rp
 
 
 def run_fifo_crawler(
@@ -18,6 +38,8 @@ def run_fifo_crawler(
     max_assets: int = 50,
     same_domain_only: bool = True,
     fetch_bytes_fn=default_fetch_bytes,
+    respect_robots: bool = True,
+    user_agent: str = "EthenBot",
 ) -> dict:
     start_norm = canonicalize_url(start_url, start_url)
     if not start_norm:
@@ -27,6 +49,9 @@ def run_fifo_crawler(
     out_path = Path(output_file)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     assets_root = Path(assets_dir)
+
+    robots = _load_robots(start_norm, fetch_bytes_fn, user_agent) if respect_robots else None
+    robots_blocked: list[str] = []
 
     fifo_queue: deque[dict] = deque([{
         "url": start_norm,
@@ -49,6 +74,10 @@ def run_fifo_crawler(
         if depth > max_depth:
             continue
 
+        if robots is not None and not robots.can_fetch(user_agent, url):
+            robots_blocked.append(url)
+            continue
+
         try:
             status, raw_bytes, ctype = fetch_bytes_fn(url)
         except Exception as exc:
@@ -66,7 +95,18 @@ def run_fifo_crawler(
             if len(assets_data) < max_assets:
                 asset = save_asset(url, kind, task["parent_url"] or url, assets_root, fetch_bytes_fn)
                 if asset:
-                    assets_data.append(asset)
+                    # save_asset returns a dict with "error" on a failed download; that is
+                    # not a saved asset, so it belongs in failed_data, not assets_data.
+                    if "error" in asset:
+                        failed_data.append({
+                            "url": url,
+                            "depth": depth,
+                            "parent_url": task["parent_url"],
+                            "anchor_text": task["anchor_text"],
+                            "error": asset["error"],
+                        })
+                    else:
+                        assets_data.append(asset)
             continue
 
         if status != 200 or not raw_bytes:
@@ -84,15 +124,23 @@ def run_fifo_crawler(
         for bad in soup(["script", "style", "noscript"]):
             bad.decompose()
 
+        # `scope` keeps nav/header/footer so links inside menus still get discovered and
+        # crawled. `content_scope` is a copy with that boilerplate stripped, used only for
+        # the text/headings/tables that actually describe the page, so the same menu text
+        # doesn't repeat verbatim on every single page in the output.
         scope = soup.select_one("main") or soup.select_one("article") or soup.body or soup
+        content_scope = BeautifulSoup(str(scope), "html.parser")
+        for boiler in content_scope.select(", ".join(BOILERPLATE_SELECTORS)):
+            boiler.decompose()
+
         title = " ".join((soup.title.string or "").split()) if soup.title and soup.title.string else ""
         headings = [
             " ".join(h.get_text(" ", strip=True).split())
-            for h in scope.find_all(["h1", "h2", "h3"])
+            for h in content_scope.find_all(["h1", "h2", "h3"])
             if h.get_text(strip=True)
         ]
-        text = " ".join(scope.get_text(" ", strip=True).split())
-        tables = extract_tables(scope)
+        text = " ".join(content_scope.get_text(" ", strip=True).split())
+        tables = extract_tables(content_scope)
 
         page_images: list[str] = []
         for img in scope.find_all("img", src=True):
@@ -111,8 +159,11 @@ def run_fifo_crawler(
                     fetch_bytes_fn=fetch_bytes_fn,
                     extra={"alt_text": alt_text},
                 )
-                if asset:
+                if asset and "error" not in asset:
                     assets_data.append(asset)
+                elif asset:
+                    failed_data.append({"url": img_url, "depth": depth, "parent_url": url,
+                                         "anchor_text": "IMAGE", "error": asset["error"]})
 
         page_docs: list[str] = []
         enqueued_count = 0
@@ -138,8 +189,11 @@ def run_fifo_crawler(
                         fetch_bytes_fn=fetch_bytes_fn,
                         extra={"anchor_text": anchor},
                     )
-                    if asset:
+                    if asset and "error" not in asset:
                         assets_data.append(asset)
+                    elif asset:
+                        failed_data.append({"url": joined, "depth": depth, "parent_url": url,
+                                             "anchor_text": anchor, "error": asset["error"]})
                 continue
 
             if low_path.endswith(SKIP_EXTS) or low_path.endswith(IMAGE_EXTS):
@@ -184,6 +238,8 @@ def run_fifo_crawler(
         "assets_saved_count": len(assets_data),
         "failed_count": len(failed_data),
         "remaining_in_fifo_queue": len(fifo_queue),
+        "robots_blocked_count": len(robots_blocked),
+        "robots_blocked": robots_blocked,
         "pages": pages_data,
         "assets": assets_data,
         "failed": failed_data,
